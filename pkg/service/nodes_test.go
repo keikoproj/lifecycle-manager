@@ -199,6 +199,44 @@ func Test_DrainNodeNegative(t *testing.T) {
 	}
 }
 
+func Test_CordonNode(t *testing.T) {
+	t.Log("Test_CordonNode: node should be marked unschedulable")
+	kubeClient := fake.NewSimpleClientset()
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
+	kubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+
+	if err := cordonNode(kubeClient, node); err != nil {
+		t.Fatalf("cordonNode: expected error not to have occured, %v", err)
+	}
+	got, _ := kubeClient.CoreV1().Nodes().Get(context.Background(), "test-node", metav1.GetOptions{})
+	if !got.Spec.Unschedulable {
+		t.Fatal("cordonNode: expected node to be unschedulable")
+	}
+}
+
+func Test_GetNodeFresh(t *testing.T) {
+	t.Log("Test_GetNodeFresh: should return the current node, or an error when it does not exist")
+	kubeClient := fake.NewSimpleClientset()
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-node"},
+		Status: v1.NodeStatus{
+			Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionUnknown}},
+		},
+	}
+	kubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+
+	got, err := getNodeFresh(kubeClient, "test-node")
+	if err != nil {
+		t.Fatalf("getNodeFresh: expected error not to have occured, %v", err)
+	}
+	if !isNodeStatusInCondition(got, v1.ConditionUnknown) {
+		t.Fatal("getNodeFresh: expected the stored node status")
+	}
+	if _, err := getNodeFresh(kubeClient, "missing-node"); err == nil {
+		t.Fatal("getNodeFresh: expected error for a missing node")
+	}
+}
+
 func Test_RunCommand(t *testing.T) {
 	t.Log("Test_DrainNodePositive: should successfully run command")
 	_, err := runCommand("/bin/sleep", []string{"0"})

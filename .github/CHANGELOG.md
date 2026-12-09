@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+* Nodes whose `Ready` condition is `Unknown` are no longer drained. The status is confirmed with a fresh read from the API server; if it is still `Unknown`, the node is cordoned, its non-daemonset pods are force-deleted with a zero grace period, the node is deleted, and the lifecycle hook is completed with `CONTINUE` right away. Load balancer deregistration is skipped for these nodes. A node that has recovered, or whose status cannot be read, is drained as before. Previously the drain and graceful escalation could not complete on such a node and the event ended in `ABANDON` without deleting the node.
+* `--drain-timeout-unknown` is deprecated and has no effect. It is still accepted so existing deployments keep starting.
+* Added the `UnknownNodeFastTerminated` event and the `lifecycle_manager_fast_terminated_unknown_nodes_total` metric.
+* The example ClusterRole now grants `delete` on pods and nodes, which lifecycle-manager already requires.
+
 ## v0.6.3
 
 * Bump github.com/spf13/cobra from 1.7.0 to 1.8.0 by @dependabot in #172

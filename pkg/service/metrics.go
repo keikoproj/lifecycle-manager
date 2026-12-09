@@ -33,6 +33,7 @@ const (
 	FailedNodeDrainTotalMetric        = "failed_node_drain_total"
 	FailedNodeDeleteTotalMetric       = "failed_node_delete_total"
 	RejectedEventsTotalMetric         = "rejected_events_total"
+	FastTerminatedUnknownNodesMetric  = "fast_terminated_unknown_nodes_total"
 )
 
 type MetricsServer struct {
@@ -63,6 +64,7 @@ func (m *MetricsServer) Start() {
 		FailedNodeDrainTotalMetric:        "indicates the sum of all events that failed to drain the node.",
 		FailedNodeDeleteTotalMetric:       "indicates the sum of all events that failed to delete the node.",
 		RejectedEventsTotalMetric:         "indicates the sum of all rejected events.",
+		FastTerminatedUnknownNodesMetric:  "indicates the sum of all nodes in unknown state that were terminated without a drain.",
 	}
 
 	for gaugeName, desc := range gaugeIndex {

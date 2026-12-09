@@ -74,20 +74,19 @@ var serveCmd = &cobra.Command{
 
 		// prepare runtime context
 		context := service.ManagerContext{
-			CacheConfig:                cacheCfg,
-			KubectlLocalPath:           kubectlLocalPath,
-			QueueName:                  queueName,
-			DrainTimeoutSeconds:        int64(drainTimeoutSeconds),
-			DrainTimeoutUnknownSeconds: int64(drainTimeoutUnknownSeconds),
-			PollingIntervalSeconds:     int64(pollingIntervalSeconds),
-			DrainRetryIntervalSeconds:  int64(drainRetryIntervalSeconds),
-			MaxDrainConcurrency:        semaphore.NewWeighted(maxDrainConcurrency),
-			MaxTimeToProcessSeconds:    int64(maxTimeToProcessSeconds),
-			MaxTerminationGracePeriod:  maxTerminationGracePeriod,
-			DrainRetryAttempts:         uint(drainRetryAttempts),
-			Region:                     region,
-			WithDeregister:             deregisterTargetGroups,
-			DeregisterTargetTypes:      deregisterTargetTypes,
+			CacheConfig:               cacheCfg,
+			KubectlLocalPath:          kubectlLocalPath,
+			QueueName:                 queueName,
+			DrainTimeoutSeconds:       int64(drainTimeoutSeconds),
+			PollingIntervalSeconds:    int64(pollingIntervalSeconds),
+			DrainRetryIntervalSeconds: int64(drainRetryIntervalSeconds),
+			MaxDrainConcurrency:       semaphore.NewWeighted(maxDrainConcurrency),
+			MaxTimeToProcessSeconds:   int64(maxTimeToProcessSeconds),
+			MaxTerminationGracePeriod: maxTerminationGracePeriod,
+			DrainRetryAttempts:        uint(drainRetryAttempts),
+			Region:                    region,
+			WithDeregister:            deregisterTargetGroups,
+			DeregisterTargetTypes:     deregisterTargetTypes,
 		}
 
 		s := service.New(auth, context)
@@ -105,7 +104,8 @@ func init() {
 	serveCmd.Flags().Int64Var(&maxDrainConcurrency, "max-drain-concurrency", 32, "maximum number of node drains to process in parallel")
 	serveCmd.Flags().Int64Var(&maxTimeToProcessSeconds, "max-time-to-process", 3600, "max time to spend processing an event")
 	serveCmd.Flags().IntVar(&drainTimeoutSeconds, "drain-timeout", 300, "hard time limit for draining healthy nodes")
-	serveCmd.Flags().IntVar(&drainTimeoutUnknownSeconds, "drain-timeout-unknown", 30, "hard time limit for draining nodes that are in unknown state")
+	serveCmd.Flags().IntVar(&drainTimeoutUnknownSeconds, "drain-timeout-unknown", 30, "deprecated and ignored: nodes in unknown state are no longer drained")
+	_ = serveCmd.Flags().MarkDeprecated("drain-timeout-unknown", "nodes in unknown state are no longer drained; they are force-terminated immediately")
 	serveCmd.Flags().IntVar(&drainRetryIntervalSeconds, "drain-interval", 30, "interval in seconds for which to retry draining")
 	serveCmd.Flags().IntVar(&drainRetryAttempts, "drain-retries", 3, "number of times to retry the node drain operation")
 	serveCmd.Flags().IntVar(&pollingIntervalSeconds, "polling-interval", 10, "interval in seconds for which to poll SQS")

@@ -16,6 +16,12 @@ lifecycle-manager uses lifecycle hooks from the autoscaling group (via SQS) to p
 
 In addition to node draining, lifecycle-manager also tries to deregister the instance from any discovered ALB target group, this helps with pre-draining for the ALB instances prior to shutdown in order to avoid in-flight 5xx errors on your ALB - this feature is currently supported for `aws-alb-ingress-controller`.
 
+### Nodes in unknown state
+
+A node whose `Ready` condition is `Unknown` has a kubelet that stopped reporting, so a drain cannot evict its pods. When the node is `Unknown` at the time the termination event arrives, lifecycle-manager re-reads it from the API server to confirm. If it is still `Unknown`, the node is not drained: lifecycle-manager cordons it, force-deletes its non-daemonset pods with a zero grace period so replacements can start on other nodes, deletes the node object, and completes the lifecycle hook with `CONTINUE` right away so the instance is terminated. If the node has recovered, or the confirm read fails, the node is drained as usual. Each occurrence publishes an `UnknownNodeFastTerminated` event and increments `lifecycle_manager_fast_terminated_unknown_nodes_total`.
+
+On this path pods are not given a chance to shut down gracefully, and load balancer deregistration is skipped so the hook is not held. A node that becomes `Unknown` after its drain has started is still drained. Workloads that keep in-flight state should checkpoint it outside the pod so a replacement can resume.
+
 ## Usage
 
 1. Configure your scaling groups to notify lifecycle-manager of terminations. you can use the provided enrollment CLI by running
@@ -129,7 +135,7 @@ time="2020-03-11T07:24:49Z" level=info msg="event ce25c321-ec67-3f0b-c156-a7c1f7
 | max-time-to-process | 3600 | Int | max time to spend processing an event |
 | max-termination-grace-period | 900 | Int | grace period in seconds to wait for pods to terminate after max-time-to-process is reached |
 | drain-timeout | 300 | Int | hard time limit for draining healthy nodes |
-| drain-timeout-unknown | 30 | Int | hard time limit for draining nodes that are in unknown state |
+| drain-timeout-unknown | 30 | Int | deprecated and ignored; nodes in unknown state are not drained (see [Nodes in unknown state](#nodes-in-unknown-state)) |
 | drain-interval | 30 | Int | interval in seconds for which to retry draining |
 | drain-retries | 3 | Int | number of times to retry the node drain operation |
 | polling-interval | 10 | Int | interval in seconds for which to poll SQS |

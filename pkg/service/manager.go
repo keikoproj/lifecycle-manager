@@ -38,20 +38,19 @@ type Manager struct {
 
 // ManagerContext contain the user input parameters on the current context
 type ManagerContext struct {
-	CacheConfig                *cache.Config
-	KubectlLocalPath           string
-	QueueName                  string
-	Region                     string
-	DrainTimeoutUnknownSeconds int64
-	DrainTimeoutSeconds        int64
-	DrainRetryIntervalSeconds  int64
-	DrainRetryAttempts         uint
-	PollingIntervalSeconds     int64
-	WithDeregister             bool
-	DeregisterTargetTypes      []string
-	MaxDrainConcurrency        *semaphore.Weighted
-	MaxTimeToProcessSeconds    int64
-	MaxTerminationGracePeriod  int64
+	CacheConfig               *cache.Config
+	KubectlLocalPath          string
+	QueueName                 string
+	Region                    string
+	DrainTimeoutSeconds       int64
+	DrainRetryIntervalSeconds int64
+	DrainRetryAttempts        uint
+	PollingIntervalSeconds    int64
+	WithDeregister            bool
+	DeregisterTargetTypes     []string
+	MaxDrainConcurrency       *semaphore.Weighted
+	MaxTimeToProcessSeconds   int64
+	MaxTerminationGracePeriod int64
 }
 
 // Authenticator holds clients for all required APIs
