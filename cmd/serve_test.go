@@ -115,13 +115,16 @@ func Test_validateServeConfig_maxTimeAtExactCeiling(t *testing.T) {
 	}
 }
 
-func Test_drainTimeoutUnknownFlagStillAccepted(t *testing.T) {
+func Test_drainTimeoutUnknownFlag(t *testing.T) {
 	flag := serveCmd.Flags().Lookup("drain-timeout-unknown")
 	if flag == nil {
-		t.Fatal("expected --drain-timeout-unknown to stay registered")
+		t.Fatal("expected --drain-timeout-unknown to be registered")
 	}
-	if flag.Deprecated == "" {
-		t.Fatal("expected --drain-timeout-unknown to be marked deprecated")
+	if flag.Deprecated != "" {
+		t.Fatalf("expected --drain-timeout-unknown not to be deprecated, got: %q", flag.Deprecated)
+	}
+	if flag.DefValue != "30" {
+		t.Fatalf("expected --drain-timeout-unknown default 30, got: %v", flag.DefValue)
 	}
 	if err := serveCmd.Flags().Parse([]string{"--drain-timeout-unknown=60"}); err != nil {
 		t.Fatalf("expected --drain-timeout-unknown=60 to parse, got: %v", err)

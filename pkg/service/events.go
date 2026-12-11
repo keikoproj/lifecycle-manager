@@ -73,10 +73,10 @@ const (
 	EventReasonGracefulPodDeletionAfterDrainFailed EventReason = "GracefulPodDeletionAfterDrainFailed"
 	// EventMessageGracefulPodDeletionAfterDrainFailed is the message for a drain-failure escalation that force-deletes pods with the capped grace period
 	EventMessageGracefulPodDeletionAfterDrainFailed = "instance %v drain failed, deleted %v pods for graceful termination on node %v"
-	// EventReasonUnknownNodeFastTerminated is the reason for terminating a node in unknown state without draining it
-	EventReasonUnknownNodeFastTerminated EventReason = "UnknownNodeFastTerminated"
-	// EventMessageUnknownNodeFastTerminated is the message for terminating a node in unknown state without draining it
-	EventMessageUnknownNodeFastTerminated = "node %v is in unknown state, skipped drain and force-deleted %v pods with no grace period"
+	// EventReasonUnknownNodeReleased is the reason for releasing the lifecycle hook of a node in unknown state
+	EventReasonUnknownNodeReleased EventReason = "UnknownNodeReleased"
+	// EventMessageUnknownNodeReleased is the message for releasing the lifecycle hook of a node in unknown state
+	EventMessageUnknownNodeReleased = "node %v is in unknown state, released the lifecycle hook without deleting its pods or node"
 )
 
 var (
@@ -97,7 +97,7 @@ var (
 		EventReasonInstanceDeregisterSucceeded:         EventLevelNormal,
 		EventReasonInstanceDeregisterFailed:            EventLevelWarning,
 		EventReasonGracefulPodDeletionAfterDrainFailed: EventLevelWarning,
-		EventReasonUnknownNodeFastTerminated:           EventLevelWarning,
+		EventReasonUnknownNodeReleased:                 EventLevelWarning,
 	}
 )
 

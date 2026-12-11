@@ -71,6 +71,7 @@ func (mgr *Manager) Start() {
 	log.Infof("polling interval seconds = %v", ctx.PollingIntervalSeconds)
 	log.Infof("max time to process seconds = %v", ctx.MaxTimeToProcessSeconds)
 	log.Infof("node drain timeout seconds = %v", ctx.DrainTimeoutSeconds)
+	log.Infof("unknown node drain timeout seconds = %v", ctx.DrainTimeoutUnknownSeconds)
 	log.Infof("node drain retry interval seconds = %v", ctx.DrainRetryIntervalSeconds)
 	log.Infof("node drain retry attempts = %v", ctx.DrainRetryAttempts)
 	log.Infof("max termination grace period seconds = %v", ctx.MaxTerminationGracePeriod)
@@ -242,7 +243,6 @@ func (mgr *Manager) drainNodeTarget(event *LifecycleEvent) error {
 		metrics            = mgr.metrics
 		drainTimeout       = ctx.DrainTimeoutSeconds
 		drainRetryAttempts = ctx.DrainRetryAttempts
-		retryInterval      = ctx.DrainRetryIntervalSeconds
 		successMsg         = fmt.Sprintf(EventMessageNodeDrainSucceeded, event.referencedNode.Name)
 	)
 
@@ -256,7 +256,8 @@ func (mgr *Manager) drainNodeTarget(event *LifecycleEvent) error {
 	defer metrics.DecGauge(DrainingInstancesCountMetric)
 
 	log.Infof("%v> draining node/%v", event.EC2InstanceID, event.referencedNode.Name)
-	err := drainNode(kubeClient, &event.referencedNode, drainTimeout, retryInterval, drainRetryAttempts)
+	// retries on a healthy node run back to back; --max-time-to-process is validated against that
+	err := drainNode(kubeClient, &event.referencedNode, drainTimeout, 0, drainRetryAttempts)
 	if err != nil {
 		metrics.AddCounter(FailedNodeDrainTotalMetric, 1)
 		failMsg := fmt.Sprintf(EventMessageNodeDrainFailed, event.referencedNode.Name, err)
@@ -284,39 +285,40 @@ func (mgr *Manager) drainNodeTarget(event *LifecycleEvent) error {
 	return nil
 }
 
-// fastTerminateUnknownNode terminates a node whose kubelet has stopped reporting.
-// Evictions on such a node never complete, so its pods are force-deleted with no
-// grace period and the node object is removed, letting replacements start elsewhere.
-// Load balancer deregistration is skipped so the hook completes and the instance,
-// along with any containers still running on it, is terminated right away.
-// Only a failure to delete the node object fails the event.
-func (mgr *Manager) fastTerminateUnknownNode(event *LifecycleEvent) error {
+// releaseUnknownNode handles a node whose kubelet had stopped reporting when the
+// termination event arrived. Up to DrainRetryAttempts drains are attempted, each
+// capped at DrainTimeoutUnknownSeconds, or none when that is 0. Whatever the
+// outcome, the hook is then released without the graceful escalation, load
+// balancer deregistration, or deleting the pods or node: once the ASG terminates
+// the instance, Kubernetes removes the node object and its pods.
+func (mgr *Manager) releaseUnknownNode(event *LifecycleEvent) error {
 	var (
+		ctx        = &mgr.context
 		kubeClient = mgr.authenticator.KubernetesClient
 		metrics    = mgr.metrics
 		instanceID = event.EC2InstanceID
 		nodeName   = event.referencedNode.Name
 	)
 
-	log.Warnf("%v> node/%v is in unknown state, terminating without drain", instanceID, nodeName)
-	metrics.AddCounter(FastTerminatedUnknownNodesMetric, 1)
-
-	if err := cordonNode(kubeClient, &event.referencedNode); err != nil {
-		log.Errorf("%v> failed to cordon node/%v, continuing: %v", instanceID, nodeName, err)
+	if ctx.DrainTimeoutUnknownSeconds == 0 {
+		log.Warnf("%v> node/%v is in unknown state and drain-timeout-unknown is 0, skipping drain", instanceID, nodeName)
+		if err := cordonNode(kubeClient, &event.referencedNode); err != nil {
+			log.Errorf("%v> failed to cordon node/%v, continuing: %v", instanceID, nodeName, err)
+		}
+	} else {
+		log.Warnf("%v> node/%v is in unknown state, draining with %vs limit per attempt", instanceID, nodeName, ctx.DrainTimeoutUnknownSeconds)
+		err := drainNode(kubeClient, &event.referencedNode, ctx.DrainTimeoutUnknownSeconds, ctx.DrainRetryIntervalSeconds, ctx.DrainRetryAttempts)
+		if err != nil {
+			metrics.AddCounter(FailedNodeDrainTotalMetric, 1)
+			log.Warnf("%v> drain attempts on node/%v failed, releasing the lifecycle hook: %v", instanceID, nodeName, err)
+		}
 	}
 
-	deleted, err := deletePodsOnNode(kubeClient, nodeName, 0)
-	if err != nil {
-		log.Errorf("%v> failed to force-delete pods on node/%v, continuing: %v", instanceID, nodeName, err)
-	}
-	msg := fmt.Sprintf(EventMessageUnknownNodeFastTerminated, nodeName, deleted)
-	publishKubernetesEvent(kubeClient, newKubernetesEvent(EventReasonUnknownNodeFastTerminated, getMessageFields(event, msg)))
+	metrics.AddCounter(ReleasedUnknownNodesMetric, 1)
+	msg := fmt.Sprintf(EventMessageUnknownNodeReleased, nodeName)
+	publishKubernetesEvent(kubeClient, newKubernetesEvent(EventReasonUnknownNodeReleased, getMessageFields(event, msg)))
 
 	mgr.clearInProgressAnnotations(event)
-
-	if err := mgr.deleteNodeTarget(event); err != nil {
-		return errors.Wrap(err, "failed to delete the node")
-	}
 	return nil
 }
 
@@ -720,19 +722,9 @@ func (mgr *Manager) handleEvent(event *LifecycleEvent) error {
 		}
 	}
 
-	// a node in unknown state cannot be drained, so it does not take a drain semaphore slot.
-	// The snapshot was taken when the message arrived, so the status is confirmed before
-	// pods are force-deleted; a node that recovered or could not be read is drained instead.
+	// a node in unknown state does not take a drain semaphore slot, so it is not queued behind slow drains
 	if isNodeStatusInCondition(event.referencedNode, v1.ConditionUnknown) {
-		node, err := getNodeFresh(mgr.authenticator.KubernetesClient, event.referencedNode.Name)
-		switch {
-		case err != nil:
-			log.Warnf("%v> failed to confirm unknown state of node/%v, draining instead: %v", event.EC2InstanceID, event.referencedNode.Name, err)
-		case isNodeStatusInCondition(node, v1.ConditionUnknown):
-			return mgr.fastTerminateUnknownNode(event)
-		default:
-			log.Infof("%v> node/%v is no longer in unknown state, draining instead", event.EC2InstanceID, event.referencedNode.Name)
-		}
+		return mgr.releaseUnknownNode(event)
 	}
 
 	// acquire a semaphore to drain the node, allow up to mgr.maxDrainConcurrency drains in parallel

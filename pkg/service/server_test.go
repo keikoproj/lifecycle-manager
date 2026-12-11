@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"testing"
 	"time"
 
@@ -893,25 +892,48 @@ func _handleEventWithin(t *testing.T, mgr *Manager, event *LifecycleEvent, d tim
 	}
 }
 
-func Test_ProcessUnknownNodeFastTerminates(t *testing.T) {
-	t.Log("Test_ProcessUnknownNodeFastTerminates: unknown node skips drain, pods are deleted with grace 0, node is deleted, hook completes with CONTINUE")
+// _expectReleasedNotDeleted checks that an unknown node's hook was released without
+// lifecycle-manager deleting the node, force-deleting pods, escalating, or re-reading the node.
+func _expectReleasedNotDeleted(t *testing.T, kubeClient *fake.Clientset, nodeName string) {
+	t.Helper()
+	// checked before this helper issues reads of its own
+	for _, action := range kubeClient.Actions() {
+		if action.GetVerb() == "get" && action.GetResource().Resource == "nodes" {
+			t.Fatal("expected the decision to use the event's node snapshot, not a fresh read")
+		}
+	}
+	if !_nodeExists(kubeClient, nodeName) {
+		t.Fatal("expected the node object to be left for Kubernetes to remove")
+	}
+	if n := _countEventsWithReason(t, kubeClient, EventReasonUnknownNodeReleased); n != 1 {
+		t.Fatalf("expected 1 %v event, got: %v", EventReasonUnknownNodeReleased, n)
+	}
+	if n := _countEventsWithReason(t, kubeClient, EventReasonGracefulPodDeletionAfterDrainFailed); n != 0 {
+		t.Fatalf("expected no escalation, got %v %v events", n, EventReasonGracefulPodDeletionAfterDrainFailed)
+	}
+	for _, grace := range _podDeleteGracePeriods(kubeClient) {
+		if grace == 0 {
+			t.Fatal("expected no pod to be force-deleted with grace 0")
+		}
+	}
+}
+
+func Test_ProcessUnknownNodeZeroTimeoutReleasesHook(t *testing.T) {
+	t.Log("Test_ProcessUnknownNodeZeroTimeoutReleasesHook: with drain-timeout-unknown 0 the node is cordoned and the hook released with CONTINUE, no drain, pods and node left in place")
 	var (
 		instanceID = "i-123486890234"
 		nodeName   = "unknown-node"
 		asgStubber = &stubAutoscaling{}
-		sqsStubber = &stubSQS{}
 		kubeClient = fake.NewSimpleClientset()
 	)
 
 	node := _newNodeInCondition(nodeName, instanceID, v1.ConditionUnknown)
 	kubeClient.CoreV1().Nodes().Create(context.Background(), node, apimachinery_v1.CreateOptions{})
 	_createPodOnNode(t, kubeClient, "default", "workload-pod", nodeName)
-	_createPodOnNode(t, kubeClient, "kube-system", "ds-pod", nodeName,
-		apimachinery_v1.OwnerReference{Kind: "DaemonSet", Name: "my-ds", APIVersion: "apps/v1"})
 
 	auth := Authenticator{
 		ScalingGroupClient: asgStubber,
-		SQSClient:          sqsStubber,
+		SQSClient:          &stubSQS{},
 		KubernetesClient:   kubeClient,
 	}
 	mgr := New(auth, _newBasicContext())
@@ -925,20 +947,12 @@ func Test_ProcessUnknownNodeFastTerminates(t *testing.T) {
 	if asgStubber.lastCompleteAction != ContinueAction {
 		t.Fatalf("expected lifecycle action %v, got: %v", ContinueAction, asgStubber.lastCompleteAction)
 	}
-	if _nodeExists(kubeClient, nodeName) {
-		t.Fatal("expected node to be deleted")
+	_expectReleasedNotDeleted(t, kubeClient, nodeName)
+	if got := _podDeleteGracePeriods(kubeClient); len(got) != 0 {
+		t.Fatalf("expected no pod deletes, got: %v", got)
 	}
-	if event.drainCompleted {
-		t.Fatal("expected drain to be skipped for an unknown node")
-	}
-	if got := _podDeleteGracePeriods(kubeClient); !reflect.DeepEqual(got, []int64{0}) {
-		t.Fatalf("expected one pod delete with grace 0, got: %v", got)
-	}
-	if _, err := kubeClient.CoreV1().Pods("default").Get(context.Background(), "workload-pod", apimachinery_v1.GetOptions{}); err == nil {
-		t.Fatal("expected workload pod to be deleted")
-	}
-	if _, err := kubeClient.CoreV1().Pods("kube-system").Get(context.Background(), "ds-pod", apimachinery_v1.GetOptions{}); err != nil {
-		t.Fatalf("expected daemonset pod to survive, got: %v", err)
+	if _, err := kubeClient.CoreV1().Pods("default").Get(context.Background(), "workload-pod", apimachinery_v1.GetOptions{}); err != nil {
+		t.Fatalf("expected the workload pod to be left in place, got: %v", err)
 	}
 	cordoned := false
 	for _, action := range kubeClient.Actions() {
@@ -952,8 +966,53 @@ func Test_ProcessUnknownNodeFastTerminates(t *testing.T) {
 	if !cordoned {
 		t.Fatal("expected the node to be cordoned")
 	}
-	if n := _countEventsWithReason(t, kubeClient, EventReasonUnknownNodeFastTerminated); n != 1 {
-		t.Fatalf("expected 1 %v event, got: %v", EventReasonUnknownNodeFastTerminated, n)
+}
+
+func Test_ProcessUnknownNodeFailedDrainsReleaseHook(t *testing.T) {
+	t.Log("Test_ProcessUnknownNodeFailedDrainsReleaseHook: drain attempts that time out are retried with the interval between them, then the hook is released without escalation")
+	var (
+		instanceID = "i-123486890234"
+		nodeName   = "unknown-node"
+		asgStubber = &stubAutoscaling{}
+		kubeClient = fake.NewSimpleClientset()
+	)
+	// no eviction subresource, so the drain deletes pods directly
+	kubeClient.Fake.Resources = []*apimachinery_v1.APIResourceList{
+		{GroupVersion: "v1", APIResources: []apimachinery_v1.APIResource{{Name: "pods", Kind: "Pod"}}},
+	}
+	// pods never leave the API, as on a node whose kubelet stopped reporting
+	kubeClient.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+
+	node := _newNodeInCondition(nodeName, instanceID, v1.ConditionUnknown)
+	kubeClient.CoreV1().Nodes().Create(context.Background(), node, apimachinery_v1.CreateOptions{})
+	_createPodOnNode(t, kubeClient, "default", "workload-pod", nodeName)
+
+	auth := Authenticator{
+		ScalingGroupClient: asgStubber,
+		SQSClient:          &stubSQS{},
+		KubernetesClient:   kubeClient,
+	}
+	ctx := _newBasicContext()
+	ctx.DrainTimeoutUnknownSeconds = 1
+	ctx.DrainRetryIntervalSeconds = 1
+	mgr := New(auth, ctx)
+	event := _newTerminationEvent(instanceID, node)
+
+	start := time.Now()
+	mgr.Process(event)
+	elapsed := time.Since(start)
+
+	if asgStubber.lastCompleteAction != ContinueAction {
+		t.Fatalf("expected lifecycle action %v, got: %v", ContinueAction, asgStubber.lastCompleteAction)
+	}
+	_expectReleasedNotDeleted(t, kubeClient, nodeName)
+	if got := _podDeleteGracePeriods(kubeClient); len(got) != int(ctx.DrainRetryAttempts) {
+		t.Fatalf("expected one pod delete per drain attempt (%v), got: %v", ctx.DrainRetryAttempts, got)
+	}
+	if minimum := time.Duration(ctx.DrainRetryAttempts-1) * time.Second; elapsed < minimum {
+		t.Fatalf("expected at least %v of pauses between attempts, took %v", minimum, elapsed)
 	}
 }
 
@@ -982,103 +1041,46 @@ func Test_HandleEventReadyNodeIsDrained(t *testing.T) {
 	if !event.drainCompleted {
 		t.Fatal("expected ready node to be drained")
 	}
-	if n := _countEventsWithReason(t, kubeClient, EventReasonUnknownNodeFastTerminated); n != 0 {
-		t.Fatalf("expected no %v event for a ready node, got: %v", EventReasonUnknownNodeFastTerminated, n)
+	if n := _countEventsWithReason(t, kubeClient, EventReasonUnknownNodeReleased); n != 0 {
+		t.Fatalf("expected no %v event for a ready node, got: %v", EventReasonUnknownNodeReleased, n)
 	}
 }
 
-// _expectDrainedNotFastTerminated checks that an event went through the normal drain path.
-func _expectDrainedNotFastTerminated(t *testing.T, kubeClient *fake.Clientset, event *LifecycleEvent) {
-	t.Helper()
-	if !event.drainCompleted {
-		t.Fatal("expected the node to be drained")
-	}
-	if n := _countEventsWithReason(t, kubeClient, EventReasonUnknownNodeFastTerminated); n != 0 {
-		t.Fatalf("expected no %v event, got: %v", EventReasonUnknownNodeFastTerminated, n)
-	}
-	for _, grace := range _podDeleteGracePeriods(kubeClient) {
-		if grace == 0 {
-			t.Fatal("expected no pod to be force-deleted with grace 0")
+func Test_HandleEventSnapshotDecidesUnknownPath(t *testing.T) {
+	t.Log("Test_HandleEventSnapshotDecidesUnknownPath: the event's node snapshot decides; an Unknown snapshot is released even if the node has since recovered, and a Ready snapshot is drained even if the node is now Unknown")
+	var (
+		instanceID = "i-123486890234"
+		nodeName   = "changed-node"
+	)
+
+	for _, tc := range []struct {
+		snapshot, current v1.ConditionStatus
+		expectReleased    bool
+	}{
+		{snapshot: v1.ConditionUnknown, current: v1.ConditionTrue, expectReleased: true},
+		{snapshot: v1.ConditionTrue, current: v1.ConditionUnknown, expectReleased: false},
+	} {
+		kubeClient := fake.NewSimpleClientset()
+		kubeClient.CoreV1().Nodes().Create(context.Background(), _newNodeInCondition(nodeName, instanceID, tc.current), apimachinery_v1.CreateOptions{})
+		auth := Authenticator{
+			ScalingGroupClient: &stubAutoscaling{},
+			SQSClient:          &stubSQS{},
+			KubernetesClient:   kubeClient,
 		}
-	}
-}
+		mgr := New(auth, _newBasicContext())
+		event := _newTerminationEvent(instanceID, _newNodeInCondition(nodeName, instanceID, tc.snapshot))
 
-func Test_HandleEventUnknownSnapshotHealthyAgainIsDrained(t *testing.T) {
-	t.Log("Test_HandleEventUnknownSnapshotHealthyAgainIsDrained: snapshot says Unknown but the fresh read says Ready, so the node is drained")
-	var (
-		instanceID = "i-123486890234"
-		nodeName   = "recovered-node"
-		kubeClient = fake.NewSimpleClientset()
-	)
-
-	kubeClient.CoreV1().Nodes().Create(context.Background(), _newNodeInCondition(nodeName, instanceID, v1.ConditionTrue), apimachinery_v1.CreateOptions{})
-
-	auth := Authenticator{
-		ScalingGroupClient: &stubAutoscaling{},
-		SQSClient:          &stubSQS{},
-		KubernetesClient:   kubeClient,
-	}
-	mgr := New(auth, _newBasicContext())
-	event := _newTerminationEvent(instanceID, _newNodeInCondition(nodeName, instanceID, v1.ConditionUnknown))
-
-	if err := _handleEventWithin(t, mgr, event, 10*time.Second); err != nil {
-		t.Fatalf("expected handleEvent to succeed, got: %v", err)
-	}
-	_expectDrainedNotFastTerminated(t, kubeClient, event)
-}
-
-func Test_HandleEventUnknownSnapshotFailedReadIsDrained(t *testing.T) {
-	t.Log("Test_HandleEventUnknownSnapshotFailedReadIsDrained: snapshot says Unknown but the confirm read fails, so the node is drained")
-	var (
-		instanceID = "i-123486890234"
-		nodeName   = "unreadable-node"
-		kubeClient = fake.NewSimpleClientset()
-	)
-
-	kubeClient.CoreV1().Nodes().Create(context.Background(), _newNodeInCondition(nodeName, instanceID, v1.ConditionUnknown), apimachinery_v1.CreateOptions{})
-	kubeClient.PrependReactor("get", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, fmt.Errorf("api server unavailable")
-	})
-
-	auth := Authenticator{
-		ScalingGroupClient: &stubAutoscaling{},
-		SQSClient:          &stubSQS{},
-		KubernetesClient:   kubeClient,
-	}
-	mgr := New(auth, _newBasicContext())
-	event := _newTerminationEvent(instanceID, _newNodeInCondition(nodeName, instanceID, v1.ConditionUnknown))
-
-	if err := _handleEventWithin(t, mgr, event, 10*time.Second); err != nil {
-		t.Fatalf("expected handleEvent to succeed, got: %v", err)
-	}
-	_expectDrainedNotFastTerminated(t, kubeClient, event)
-}
-
-func Test_HandleEventReadySnapshotIsDrainedWithoutConfirmRead(t *testing.T) {
-	t.Log("Test_HandleEventReadySnapshotIsDrainedWithoutConfirmRead: snapshot says Ready, so no confirm read is made and the node is drained even though the API says Unknown")
-	var (
-		instanceID = "i-123486890234"
-		nodeName   = "ready-snapshot-node"
-		kubeClient = fake.NewSimpleClientset()
-	)
-
-	kubeClient.CoreV1().Nodes().Create(context.Background(), _newNodeInCondition(nodeName, instanceID, v1.ConditionUnknown), apimachinery_v1.CreateOptions{})
-
-	auth := Authenticator{
-		ScalingGroupClient: &stubAutoscaling{},
-		SQSClient:          &stubSQS{},
-		KubernetesClient:   kubeClient,
-	}
-	mgr := New(auth, _newBasicContext())
-	event := _newTerminationEvent(instanceID, _newNodeInCondition(nodeName, instanceID, v1.ConditionTrue))
-
-	if err := _handleEventWithin(t, mgr, event, 10*time.Second); err != nil {
-		t.Fatalf("expected handleEvent to succeed, got: %v", err)
-	}
-	_expectDrainedNotFastTerminated(t, kubeClient, event)
-	for _, action := range kubeClient.Actions() {
-		if action.GetVerb() == "get" && action.GetResource().Resource == "nodes" {
-			t.Fatal("expected no confirm read for a node whose snapshot is not Unknown")
+		if err := _handleEventWithin(t, mgr, event, 10*time.Second); err != nil {
+			t.Fatalf("snapshot %v: expected handleEvent to succeed, got: %v", tc.snapshot, err)
+		}
+		released := _countEventsWithReason(t, kubeClient, EventReasonUnknownNodeReleased) == 1
+		if released != tc.expectReleased {
+			t.Fatalf("snapshot %v, current %v: expected released=%v, got %v", tc.snapshot, tc.current, tc.expectReleased, released)
+		}
+		if tc.expectReleased {
+			_expectReleasedNotDeleted(t, kubeClient, nodeName)
+		} else if !event.drainCompleted {
+			t.Fatalf("snapshot %v: expected the node to be drained", tc.snapshot)
 		}
 	}
 }
@@ -1109,13 +1111,11 @@ func Test_HandleEventUnknownNodeSkipsDrainSemaphore(t *testing.T) {
 	if err := _handleEventWithin(t, mgr, _newTerminationEvent(instanceID, node), 10*time.Second); err != nil {
 		t.Fatalf("expected handleEvent to succeed, got: %v", err)
 	}
-	if _nodeExists(kubeClient, nodeName) {
-		t.Fatal("expected node to be deleted")
-	}
+	_expectReleasedNotDeleted(t, kubeClient, nodeName)
 }
 
 func Test_HandleEventUnknownNodeSkipsDeregistration(t *testing.T) {
-	t.Log("Test_HandleEventUnknownNodeSkipsDeregistration: with deregistration enabled, the fast path makes no load balancer calls and still deletes the node")
+	t.Log("Test_HandleEventUnknownNodeSkipsDeregistration: a drain attempt that succeeds (no evictable pods) still just releases the hook; with deregistration enabled no load balancer calls are made and the node is left in place")
 	var (
 		instanceID       = "i-123486890234"
 		nodeName         = "unknown-node"
@@ -1146,6 +1146,7 @@ func Test_HandleEventUnknownNodeSkipsDeregistration(t *testing.T) {
 		KubernetesClient:   kubeClient,
 	}
 	ctx := _newBasicContext()
+	ctx.DrainTimeoutUnknownSeconds = 1
 	ctx.WithDeregister = true
 	ctx.DeregisterTargetTypes = []string{TargetTypeClassicELB.String(), TargetTypeTargetGroup.String()}
 	mgr := New(auth, ctx)
@@ -1153,13 +1154,11 @@ func Test_HandleEventUnknownNodeSkipsDeregistration(t *testing.T) {
 	if err := _handleEventWithin(t, mgr, _newTerminationEvent(instanceID, node), 10*time.Second); err != nil {
 		t.Fatalf("expected handleEvent to succeed, got: %v", err)
 	}
+	_expectReleasedNotDeleted(t, kubeClient, nodeName)
 	if calls := elbv2Stubber.timesCalledDescribeTargetGroups + elbv2Stubber.timesCalledDescribeTargetHealth + elbv2Stubber.timesCalledDeregisterTargets; calls != 0 {
 		t.Fatalf("expected no target group calls, got: %v", calls)
 	}
 	if calls := elbStubber.timesCalledDescribeLoadBalancers + elbStubber.timesCalledDescribeInstanceHealth + elbStubber.timesCalledDeregisterInstances; calls != 0 {
 		t.Fatalf("expected no classic load balancer calls, got: %v", calls)
-	}
-	if _nodeExists(kubeClient, nodeName) {
-		t.Fatal("expected node to be deleted")
 	}
 }

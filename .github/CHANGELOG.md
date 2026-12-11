@@ -3,9 +3,9 @@
 ## Unreleased
 
 ### Changed
-* Nodes whose `Ready` condition is `Unknown` are no longer drained. The status is confirmed with a fresh read from the API server; if it is still `Unknown`, the node is cordoned, its non-daemonset pods are force-deleted with a zero grace period, the node is deleted, and the lifecycle hook is completed with `CONTINUE` right away. Load balancer deregistration is skipped for these nodes. A node that has recovered, or whose status cannot be read, is drained as before. Previously the drain and graceful escalation could not complete on such a node and the event ended in `ABANDON` without deleting the node.
-* `--drain-timeout-unknown` is deprecated and has no effect. It is still accepted so existing deployments keep starting.
-* Added the `UnknownNodeFastTerminated` event and the `lifecycle_manager_fast_terminated_unknown_nodes_total` metric.
+* Nodes whose `Ready` condition is `Unknown` when the termination event arrives no longer go through the graceful escalation. lifecycle-manager makes up to `--drain-retries` drain attempts, each limited to `--drain-timeout-unknown` and separated by `--drain-interval`, then completes the lifecycle hook with `CONTINUE`. With `--drain-timeout-unknown=0` the node is cordoned and the hook is completed right away. lifecycle-manager does not deregister these nodes from load balancers or delete their pods or node object; the ASG terminates the instance and Kubernetes removes the node and its pods. Previously the escalation waited `--max-termination-grace-period` plus 30 seconds for pods that could never terminate, and the event ended in `ABANDON`.
+* `--drain-interval` is now applied between drain attempts on nodes in `Unknown` state. Drain retries on other nodes still run back to back.
+* Added the `UnknownNodeReleased` event and the `lifecycle_manager_released_unknown_nodes_total` metric.
 * The example ClusterRole now grants `delete` on pods and nodes, which lifecycle-manager already requires.
 
 ## v0.6.3

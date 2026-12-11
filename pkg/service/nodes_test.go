@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -193,7 +194,7 @@ func Test_DrainNodeNegative(t *testing.T) {
 		},
 	}
 
-	err := drainNode(kubeClient, unjoinedNode, 10, 30, 3)
+	err := drainNode(kubeClient, unjoinedNode, 10, 0, 3)
 	if err == nil {
 		t.Fatalf("drainNode: expected error to have occured, %v", err)
 	}
@@ -214,26 +215,20 @@ func Test_CordonNode(t *testing.T) {
 	}
 }
 
-func Test_GetNodeFresh(t *testing.T) {
-	t.Log("Test_GetNodeFresh: should return the current node, or an error when it does not exist")
+func Test_DrainNodePausesBetweenAttempts(t *testing.T) {
+	t.Log("Test_DrainNodePausesBetweenAttempts: failed attempts are separated by the retry interval, with no pause after the last one")
 	kubeClient := fake.NewSimpleClientset()
-	node := &v1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-node"},
-		Status: v1.NodeStatus{
-			Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionUnknown}},
-		},
-	}
-	kubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+	unjoinedNode := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "unjoined-node"}}
 
-	got, err := getNodeFresh(kubeClient, "test-node")
-	if err != nil {
-		t.Fatalf("getNodeFresh: expected error not to have occured, %v", err)
+	start := time.Now()
+	err := drainNode(kubeClient, unjoinedNode, 10, 1, 3)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("drainNode: expected error for a node that is not in the cluster")
 	}
-	if !isNodeStatusInCondition(got, v1.ConditionUnknown) {
-		t.Fatal("getNodeFresh: expected the stored node status")
-	}
-	if _, err := getNodeFresh(kubeClient, "missing-node"); err == nil {
-		t.Fatal("getNodeFresh: expected error for a missing node")
+	if elapsed < 2*time.Second || elapsed >= 3*time.Second {
+		t.Fatalf("drainNode: expected two 1s pauses between three attempts, took %v", elapsed)
 	}
 }
 
