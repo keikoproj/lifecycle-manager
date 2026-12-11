@@ -33,6 +33,7 @@ const (
 	FailedNodeDrainTotalMetric        = "failed_node_drain_total"
 	FailedNodeDeleteTotalMetric       = "failed_node_delete_total"
 	RejectedEventsTotalMetric         = "rejected_events_total"
+	ReleasedUnknownNodesMetric        = "released_unknown_nodes_total"
 )
 
 type MetricsServer struct {
@@ -63,6 +64,7 @@ func (m *MetricsServer) Start() {
 		FailedNodeDrainTotalMetric:        "indicates the sum of all events that failed to drain the node.",
 		FailedNodeDeleteTotalMetric:       "indicates the sum of all events that failed to delete the node.",
 		RejectedEventsTotalMetric:         "indicates the sum of all rejected events.",
+		ReleasedUnknownNodesMetric:        "indicates the sum of all nodes in unknown state whose lifecycle hook was released without the graceful escalation.",
 	}
 
 	for gaugeName, desc := range gaugeIndex {

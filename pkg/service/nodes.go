@@ -87,7 +87,8 @@ func drainNode(kubeClient kubernetes.Interface, node *v1.Node, timeout, retryInt
 		log.Errorf("failed to drain node %v, error: %v", node.Name, err)
 		retryAttempts -= 1
 		if retryAttempts > 0 {
-			log.Infof("retrying drain, node %v", node.Name)
+			log.Infof("retrying drain in %vs, node %v", retryInterval, node.Name)
+			time.Sleep(time.Duration(retryInterval) * time.Second)
 		}
 	}
 
@@ -205,6 +206,20 @@ func drainNodeUtil(node *v1.Node, DrainTimeout int, client kubernetes.Interface)
 		return fmt.Errorf("error draining node: %v", err)
 	}
 	return err
+}
+
+// cordonNode marks a node unschedulable without draining it.
+func cordonNode(client kubernetes.Interface, node *v1.Node) error {
+	helper := &drain.Helper{
+		Ctx:    context.Background(),
+		Client: client,
+		Out:    os.Stdout,
+		ErrOut: os.Stdout,
+	}
+	if err := drain.RunCordonOrUncordon(helper, node.DeepCopy(), true); err != nil {
+		return fmt.Errorf("error cordoning node: %v", err)
+	}
+	return nil
 }
 
 func isDaemonSetPod(pod *v1.Pod) bool {

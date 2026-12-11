@@ -16,6 +16,16 @@ lifecycle-manager uses lifecycle hooks from the autoscaling group (via SQS) to p
 
 In addition to node draining, lifecycle-manager also tries to deregister the instance from any discovered ALB target group, this helps with pre-draining for the ALB instances prior to shutdown in order to avoid in-flight 5xx errors on your ALB - this feature is currently supported for `aws-alb-ingress-controller`.
 
+### Nodes in unknown state
+
+A node whose `Ready` condition is `Unknown` has a kubelet that stopped reporting, so evictions on it usually cannot complete. lifecycle-manager uses the node status read when the termination event arrives. For a node that is `Unknown` at that point:
+
+* It makes up to `--drain-retries` drain attempts, each limited to `--drain-timeout-unknown` seconds, waiting `--drain-interval` seconds between attempts. With `--drain-timeout-unknown=0` it skips the attempts and only cordons the node.
+* It then completes the lifecycle hook with `CONTINUE`, whether or not the attempts succeeded. It does not run the graceful escalation (`--max-termination-grace-period`), deregister the node from load balancers, or delete its pods or node object.
+* The ASG terminates the instance, and Kubernetes removes the node object and its pods afterwards. Replacement pods start once that has happened, typically a few minutes after the hook is completed.
+
+Each occurrence publishes an `UnknownNodeReleased` event and increments `lifecycle_manager_released_unknown_nodes_total`. A node that becomes `Unknown` after its event has arrived is handled as a healthy node. Workloads that keep in-flight state should checkpoint it outside the pod so a replacement can resume.
+
 ## Usage
 
 1. Configure your scaling groups to notify lifecycle-manager of terminations. you can use the provided enrollment CLI by running
@@ -129,8 +139,8 @@ time="2020-03-11T07:24:49Z" level=info msg="event ce25c321-ec67-3f0b-c156-a7c1f7
 | max-time-to-process | 3600 | Int | max time to spend processing an event |
 | max-termination-grace-period | 900 | Int | grace period in seconds to wait for pods to terminate after max-time-to-process is reached |
 | drain-timeout | 300 | Int | hard time limit for draining healthy nodes |
-| drain-timeout-unknown | 30 | Int | hard time limit for draining nodes that are in unknown state |
-| drain-interval | 30 | Int | interval in seconds for which to retry draining |
+| drain-timeout-unknown | 30 | Int | hard time limit per drain attempt for nodes in unknown state; 0 skips the drain (see [Nodes in unknown state](#nodes-in-unknown-state)) |
+| drain-interval | 30 | Int | interval in seconds between drain attempts on nodes in unknown state |
 | drain-retries | 3 | Int | number of times to retry the node drain operation |
 | polling-interval | 10 | Int | interval in seconds for which to poll SQS |
 | with-deregister | true | Bool | try to deregister deleting instance from target groups |

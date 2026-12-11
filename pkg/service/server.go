@@ -243,7 +243,6 @@ func (mgr *Manager) drainNodeTarget(event *LifecycleEvent) error {
 		metrics            = mgr.metrics
 		drainTimeout       = ctx.DrainTimeoutSeconds
 		drainRetryAttempts = ctx.DrainRetryAttempts
-		retryInterval      = ctx.DrainRetryIntervalSeconds
 		successMsg         = fmt.Sprintf(EventMessageNodeDrainSucceeded, event.referencedNode.Name)
 	)
 
@@ -256,13 +255,9 @@ func (mgr *Manager) drainNodeTarget(event *LifecycleEvent) error {
 	metrics.IncGauge(DrainingInstancesCountMetric)
 	defer metrics.DecGauge(DrainingInstancesCountMetric)
 
-	if isNodeStatusInCondition(event.referencedNode, v1.ConditionUnknown) {
-		log.Infof("%v> node is in unknown state, setting drain deadline to %vs", event.EC2InstanceID, ctx.DrainTimeoutUnknownSeconds)
-		drainTimeout = ctx.DrainTimeoutUnknownSeconds
-	}
-
 	log.Infof("%v> draining node/%v", event.EC2InstanceID, event.referencedNode.Name)
-	err := drainNode(kubeClient, &event.referencedNode, drainTimeout, retryInterval, drainRetryAttempts)
+	// retries on a healthy node run back to back; --max-time-to-process is validated against that
+	err := drainNode(kubeClient, &event.referencedNode, drainTimeout, 0, drainRetryAttempts)
 	if err != nil {
 		metrics.AddCounter(FailedNodeDrainTotalMetric, 1)
 		failMsg := fmt.Sprintf(EventMessageNodeDrainFailed, event.referencedNode.Name, err)
@@ -287,6 +282,43 @@ func (mgr *Manager) drainNodeTarget(event *LifecycleEvent) error {
 
 	kEvent := newKubernetesEvent(EventReasonNodeDrainSucceeded, getMessageFields(event, successMsg))
 	publishKubernetesEvent(kubeClient, kEvent)
+	return nil
+}
+
+// releaseUnknownNode handles a node whose kubelet had stopped reporting when the
+// termination event arrived. Up to DrainRetryAttempts drains are attempted, each
+// capped at DrainTimeoutUnknownSeconds, or none when that is 0. Whatever the
+// outcome, the hook is then released without the graceful escalation, load
+// balancer deregistration, or deleting the pods or node: once the ASG terminates
+// the instance, Kubernetes removes the node object and its pods.
+func (mgr *Manager) releaseUnknownNode(event *LifecycleEvent) error {
+	var (
+		ctx        = &mgr.context
+		kubeClient = mgr.authenticator.KubernetesClient
+		metrics    = mgr.metrics
+		instanceID = event.EC2InstanceID
+		nodeName   = event.referencedNode.Name
+	)
+
+	if ctx.DrainTimeoutUnknownSeconds == 0 {
+		log.Warnf("%v> node/%v is in unknown state and drain-timeout-unknown is 0, skipping drain", instanceID, nodeName)
+		if err := cordonNode(kubeClient, &event.referencedNode); err != nil {
+			log.Errorf("%v> failed to cordon node/%v, continuing: %v", instanceID, nodeName, err)
+		}
+	} else {
+		log.Warnf("%v> node/%v is in unknown state, draining with %vs limit per attempt", instanceID, nodeName, ctx.DrainTimeoutUnknownSeconds)
+		err := drainNode(kubeClient, &event.referencedNode, ctx.DrainTimeoutUnknownSeconds, ctx.DrainRetryIntervalSeconds, ctx.DrainRetryAttempts)
+		if err != nil {
+			metrics.AddCounter(FailedNodeDrainTotalMetric, 1)
+			log.Warnf("%v> drain attempts on node/%v failed, releasing the lifecycle hook: %v", instanceID, nodeName, err)
+		}
+	}
+
+	metrics.AddCounter(ReleasedUnknownNodesMetric, 1)
+	msg := fmt.Sprintf(EventMessageUnknownNodeReleased, nodeName)
+	publishKubernetesEvent(kubeClient, newKubernetesEvent(EventReasonUnknownNodeReleased, getMessageFields(event, msg)))
+
+	mgr.clearInProgressAnnotations(event)
 	return nil
 }
 
@@ -690,6 +722,11 @@ func (mgr *Manager) handleEvent(event *LifecycleEvent) error {
 		}
 	}
 
+	// a node in unknown state does not take a drain semaphore slot, so it is not queued behind slow drains
+	if isNodeStatusInCondition(event.referencedNode, v1.ConditionUnknown) {
+		return mgr.releaseUnknownNode(event)
+	}
+
 	// acquire a semaphore to drain the node, allow up to mgr.maxDrainConcurrency drains in parallel
 	if err := mgr.context.MaxDrainConcurrency.Acquire(context.Background(), 1); err != nil {
 		return err
@@ -705,14 +742,7 @@ func (mgr *Manager) handleEvent(event *LifecycleEvent) error {
 		errs = errors.Wrap(err, "failed to deregister load balancers")
 	}
 
-	// clear the state annotation once processing is ended
-	annotations := map[string]string{
-		InProgressAnnotationKey: "",
-		QueueNameAnnotationKey:  "",
-	}
-	if err := annotateNode(mgr.context.KubectlLocalPath, event.referencedNode.Name, annotations); err != nil {
-		log.Errorf("%v> failed to clear node annotations: %v", event.EC2InstanceID, err)
-	}
+	mgr.clearInProgressAnnotations(event)
 
 	if errs != nil {
 		return errs
@@ -724,6 +754,17 @@ func (mgr *Manager) handleEvent(event *LifecycleEvent) error {
 	}
 
 	return nil
+}
+
+// clearInProgressAnnotations removes the state annotations once processing is ended
+func (mgr *Manager) clearInProgressAnnotations(event *LifecycleEvent) {
+	annotations := map[string]string{
+		InProgressAnnotationKey: "",
+		QueueNameAnnotationKey:  "",
+	}
+	if err := annotateNode(mgr.context.KubectlLocalPath, event.referencedNode.Name, annotations); err != nil {
+		log.Errorf("%v> failed to clear node annotations: %v", event.EC2InstanceID, err)
+	}
 }
 
 func waitJitter(max float64) {
