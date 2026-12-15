@@ -256,8 +256,8 @@ func (mgr *Manager) drainNodeTarget(event *LifecycleEvent) error {
 	defer metrics.DecGauge(DrainingInstancesCountMetric)
 
 	log.Infof("%v> draining node/%v", event.EC2InstanceID, event.referencedNode.Name)
-	// retries on a healthy node run back to back; --max-time-to-process is validated against that
-	err := drainNode(kubeClient, &event.referencedNode, drainTimeout, 0, drainRetryAttempts)
+	// --max-time-to-process is validated against the retries, their timeouts and the pauses between them
+	err := drainNode(kubeClient, &event.referencedNode, drainTimeout, ctx.DrainRetryIntervalSeconds, drainRetryAttempts)
 	if err != nil {
 		metrics.AddCounter(FailedNodeDrainTotalMetric, 1)
 		failMsg := fmt.Sprintf(EventMessageNodeDrainFailed, event.referencedNode.Name, err)
@@ -301,10 +301,7 @@ func (mgr *Manager) releaseUnknownNode(event *LifecycleEvent) error {
 	)
 
 	if ctx.DrainTimeoutUnknownSeconds == 0 {
-		log.Warnf("%v> node/%v is in unknown state and drain-timeout-unknown is 0, skipping drain", instanceID, nodeName)
-		if err := cordonNode(kubeClient, &event.referencedNode); err != nil {
-			log.Errorf("%v> failed to cordon node/%v, continuing: %v", instanceID, nodeName, err)
-		}
+		log.Warnf("%v> node/%v is in unknown state and drain-timeout-unknown is 0, skipping drain and releasing the lifecycle hook", instanceID, nodeName)
 	} else {
 		log.Warnf("%v> node/%v is in unknown state, draining with %vs limit per attempt", instanceID, nodeName, ctx.DrainTimeoutUnknownSeconds)
 		err := drainNode(kubeClient, &event.referencedNode, ctx.DrainTimeoutUnknownSeconds, ctx.DrainRetryIntervalSeconds, ctx.DrainRetryAttempts)

@@ -200,21 +200,6 @@ func Test_DrainNodeNegative(t *testing.T) {
 	}
 }
 
-func Test_CordonNode(t *testing.T) {
-	t.Log("Test_CordonNode: node should be marked unschedulable")
-	kubeClient := fake.NewSimpleClientset()
-	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
-	kubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
-
-	if err := cordonNode(kubeClient, node); err != nil {
-		t.Fatalf("cordonNode: expected error not to have occured, %v", err)
-	}
-	got, _ := kubeClient.CoreV1().Nodes().Get(context.Background(), "test-node", metav1.GetOptions{})
-	if !got.Spec.Unschedulable {
-		t.Fatal("cordonNode: expected node to be unschedulable")
-	}
-}
-
 func Test_DrainNodePausesBetweenAttempts(t *testing.T) {
 	t.Log("Test_DrainNodePausesBetweenAttempts: failed attempts are separated by the retry interval, with no pause after the last one")
 	kubeClient := fake.NewSimpleClientset()

@@ -208,20 +208,6 @@ func drainNodeUtil(node *v1.Node, DrainTimeout int, client kubernetes.Interface)
 	return err
 }
 
-// cordonNode marks a node unschedulable without draining it.
-func cordonNode(client kubernetes.Interface, node *v1.Node) error {
-	helper := &drain.Helper{
-		Ctx:    context.Background(),
-		Client: client,
-		Out:    os.Stdout,
-		ErrOut: os.Stdout,
-	}
-	if err := drain.RunCordonOrUncordon(helper, node.DeepCopy(), true); err != nil {
-		return fmt.Errorf("error cordoning node: %v", err)
-	}
-	return nil
-}
-
 func isDaemonSetPod(pod *v1.Pod) bool {
 	for _, ref := range pod.OwnerReferences {
 		if ref.Kind == "DaemonSet" {

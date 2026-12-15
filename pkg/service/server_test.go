@@ -919,7 +919,7 @@ func _expectReleasedNotDeleted(t *testing.T, kubeClient *fake.Clientset, nodeNam
 }
 
 func Test_ProcessUnknownNodeZeroTimeoutReleasesHook(t *testing.T) {
-	t.Log("Test_ProcessUnknownNodeZeroTimeoutReleasesHook: with drain-timeout-unknown 0 the node is cordoned and the hook released with CONTINUE, no drain, pods and node left in place")
+	t.Log("Test_ProcessUnknownNodeZeroTimeoutReleasesHook: with drain-timeout-unknown 0 the drain is skipped and the hook released with CONTINUE, no cordon, pods and node left in place")
 	var (
 		instanceID = "i-123486890234"
 		nodeName   = "unknown-node"
@@ -954,17 +954,13 @@ func Test_ProcessUnknownNodeZeroTimeoutReleasesHook(t *testing.T) {
 	if _, err := kubeClient.CoreV1().Pods("default").Get(context.Background(), "workload-pod", apimachinery_v1.GetOptions{}); err != nil {
 		t.Fatalf("expected the workload pod to be left in place, got: %v", err)
 	}
-	cordoned := false
 	for _, action := range kubeClient.Actions() {
 		if action.GetSubresource() == "eviction" {
 			t.Fatalf("expected no eviction calls, got: %v", action)
 		}
 		if action.GetVerb() == "patch" && action.GetResource().Resource == "nodes" {
-			cordoned = true
+			t.Fatalf("expected the node not to be cordoned, got: %v", action)
 		}
-	}
-	if !cordoned {
-		t.Fatal("expected the node to be cordoned")
 	}
 }
 
