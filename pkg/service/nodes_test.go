@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -193,9 +194,26 @@ func Test_DrainNodeNegative(t *testing.T) {
 		},
 	}
 
-	err := drainNode(kubeClient, unjoinedNode, 10, 30, 3)
+	err := drainNode(kubeClient, unjoinedNode, 10, 0, 3)
 	if err == nil {
 		t.Fatalf("drainNode: expected error to have occured, %v", err)
+	}
+}
+
+func Test_DrainNodePausesBetweenAttempts(t *testing.T) {
+	t.Log("Test_DrainNodePausesBetweenAttempts: failed attempts are separated by the retry interval, with no pause after the last one")
+	kubeClient := fake.NewSimpleClientset()
+	unjoinedNode := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "unjoined-node"}}
+
+	start := time.Now()
+	err := drainNode(kubeClient, unjoinedNode, 10, 1, 3)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("drainNode: expected error for a node that is not in the cluster")
+	}
+	if elapsed < 2*time.Second || elapsed >= 3*time.Second {
+		t.Fatalf("drainNode: expected two 1s pauses between three attempts, took %v", elapsed)
 	}
 }
 

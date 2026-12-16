@@ -87,7 +87,8 @@ func drainNode(kubeClient kubernetes.Interface, node *v1.Node, timeout, retryInt
 		log.Errorf("failed to drain node %v, error: %v", node.Name, err)
 		retryAttempts -= 1
 		if retryAttempts > 0 {
-			log.Infof("retrying drain, node %v", node.Name)
+			log.Infof("retrying drain in %vs, node %v", retryInterval, node.Name)
+			time.Sleep(time.Duration(retryInterval) * time.Second)
 		}
 	}
 

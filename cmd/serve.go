@@ -105,8 +105,8 @@ func init() {
 	serveCmd.Flags().Int64Var(&maxDrainConcurrency, "max-drain-concurrency", 32, "maximum number of node drains to process in parallel")
 	serveCmd.Flags().Int64Var(&maxTimeToProcessSeconds, "max-time-to-process", 3600, "max time to spend processing an event")
 	serveCmd.Flags().IntVar(&drainTimeoutSeconds, "drain-timeout", 300, "hard time limit for draining healthy nodes")
-	serveCmd.Flags().IntVar(&drainTimeoutUnknownSeconds, "drain-timeout-unknown", 30, "hard time limit for draining nodes that are in unknown state")
-	serveCmd.Flags().IntVar(&drainRetryIntervalSeconds, "drain-interval", 30, "interval in seconds for which to retry draining")
+	serveCmd.Flags().IntVar(&drainTimeoutUnknownSeconds, "drain-timeout-unknown", 30, "hard time limit per drain attempt for nodes in unknown state; 0 skips the drain")
+	serveCmd.Flags().IntVar(&drainRetryIntervalSeconds, "drain-interval", 30, "interval in seconds between drain attempts")
 	serveCmd.Flags().IntVar(&drainRetryAttempts, "drain-retries", 3, "number of times to retry the node drain operation")
 	serveCmd.Flags().IntVar(&pollingIntervalSeconds, "polling-interval", 10, "interval in seconds for which to poll SQS")
 	serveCmd.Flags().BoolVar(&deregisterTargetGroups, "with-deregister", true, "try to deregister deleting instance from target groups")
@@ -146,14 +146,19 @@ func validateServeConfig() error {
 
 	// Ensure --max-time-to-process is large enough to outlive the worst-case
 	// main-path duration: drain-retries x drain-timeout (drain exhaustion) plus
+	// the pauses between attempts ((drain-retries - 1) x drain-interval) plus
 	// max-termination-grace-period plus the escalation wait slack. If it is not,
 	// the heartbeat goroutine could exit while drainNodeTarget is still inside
 	// the graceful force-delete escalation, causing the AWS lifecycle hook to
 	// time out and ABANDON the instance.
 	drainFailureWaitSlackSeconds := service.EscalateDrainFailureWaitSlackSeconds
-	ceiling := int64(drainRetryAttempts)*int64(drainTimeoutSeconds) + maxTerminationGracePeriod + drainFailureWaitSlackSeconds
+	var drainPauses int64
+	if drainRetryAttempts > 1 {
+		drainPauses = int64(drainRetryAttempts-1) * int64(drainRetryIntervalSeconds)
+	}
+	ceiling := int64(drainRetryAttempts)*int64(drainTimeoutSeconds) + drainPauses + maxTerminationGracePeriod + drainFailureWaitSlackSeconds
 	if maxTimeToProcessSeconds < ceiling {
-		return fmt.Errorf("--max-time-to-process (%ds) must be >= (drain-retries x drain-timeout) + max-termination-grace-period + %ds = %ds",
+		return fmt.Errorf("--max-time-to-process (%ds) must be >= (drain-retries x drain-timeout) + ((drain-retries - 1) x drain-interval) + max-termination-grace-period + %ds = %ds",
 			maxTimeToProcessSeconds, drainFailureWaitSlackSeconds, ceiling)
 	}
 	return nil
